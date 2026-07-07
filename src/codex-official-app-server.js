@@ -1,11 +1,14 @@
 import { spawn, execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { listCodexProcesses } from './codex-process.js';
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_RESPONSE_TIMEOUT_MS = 20_000;
+const WINDOWS_APPS_SEGMENT_RE = /(?:^|[\\/])WindowsApps(?:[\\/]|$)/i;
+const APP_SERVER_COPY_ROOT = path.join(os.tmpdir(), 'codex-api-gateway-app-server');
 
 async function exists(file) {
   try {
@@ -14,6 +17,56 @@ async function exists(file) {
   } catch {
     return false;
   }
+}
+
+function safePathSegment(value, fallback = 'codex-app') {
+  const text = String(value || '').trim().replace(/[^a-z0-9._-]+/gi, '_').replace(/^_+|_+$/g, '');
+  return text || fallback;
+}
+
+function packageNameFromWindowsAppsPath(filePath) {
+  const parts = String(filePath || '').split(/[\\/]+/).filter(Boolean);
+  return parts.find((part) => /^OpenAI\.Codex_/i.test(part))
+    || path.basename(path.dirname(path.dirname(path.dirname(filePath))));
+}
+
+async function copyWindowsAppsExecutableToTemp(filePath) {
+  const stat = await fs.stat(filePath);
+  const packageName = safePathSegment(packageNameFromWindowsAppsPath(filePath));
+  const cacheKey = `${packageName}-${Number(stat.size || 0)}-${Math.floor(Number(stat.mtimeMs || 0))}`;
+  const cacheDir = path.join(APP_SERVER_COPY_ROOT, cacheKey);
+  const target = path.join(cacheDir, path.basename(filePath));
+  if (await exists(target)) return target;
+
+  await fs.mkdir(cacheDir, { recursive: true });
+  const temp = path.join(cacheDir, `.${path.basename(filePath)}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    await fs.copyFile(filePath, temp);
+    await fs.rename(temp, target);
+    await fs.writeFile(path.join(cacheDir, 'manifest.json'), `${JSON.stringify({
+      createdAt: new Date().toISOString(),
+      source: 'WindowsApps package executable copy',
+      packageName,
+      sourceSize: stat.size,
+      sourceMtimeMs: stat.mtimeMs,
+    }, null, 2)}\n`, 'utf8');
+    return target;
+  } catch (error) {
+    await fs.rm(temp, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+async function prepareExecutableForSpawn(candidate) {
+  if (process.platform !== 'win32' || !WINDOWS_APPS_SEGMENT_RE.test(String(candidate?.path || ''))) {
+    return candidate;
+  }
+  const copiedPath = await copyWindowsAppsExecutableToTemp(candidate.path);
+  return {
+    ...candidate,
+    path: copiedPath,
+    source: `${candidate.source}_temp_copy`,
+  };
 }
 
 function appServerPathFromLaunchPath(value) {
@@ -80,7 +133,7 @@ async function resolveOfficialAppServerExecutable() {
     const key = String(candidate.path || '').toLowerCase();
     if (!key || seen.has(key)) continue;
     seen.add(key);
-    if (await exists(candidate.path)) return candidate;
+    if (await exists(candidate.path)) return await prepareExecutableForSpawn(candidate);
   }
   throw new Error('Official Codex app-server executable was not found');
 }

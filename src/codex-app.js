@@ -173,6 +173,13 @@ function removeTopLevelKey(toml, key) {
   return parts.head.replace(re, '') + parts.rest;
 }
 
+function sanitizeCodexConfig(toml) {
+  return String(toml || '').replace(
+    /^(\s*model_reasoning_effort\s*=\s*)["']xhigh["']\s*$/m,
+    '$1"high"',
+  );
+}
+
 function setTopLevelString(toml, key, value) {
   const line = `${key} = ${tomlString(value)}`;
   const re = new RegExp(`^\\s*${escapeRegExp(key)}\\s*=.*$`, 'm');
@@ -246,7 +253,7 @@ function hasProviderSection(toml, providerId) {
 
 async function writeOpenAiBuiltinConfig({ apiServiceBaseUrl = null } = {}) {
   const { configPath } = paths();
-  let content = await readTextIfExists(configPath);
+  let content = sanitizeCodexConfig(await readTextIfExists(configPath));
   content = removeTopLevelKey(content, 'model_provider');
   content = removeTopLevelKey(content, 'openai_base_url');
   if (apiServiceBaseUrl && !hasProviderSection(content, API_SERVICE_PROVIDER_ID)) {
@@ -257,7 +264,7 @@ async function writeOpenAiBuiltinConfig({ apiServiceBaseUrl = null } = {}) {
 
 async function writeApiServiceConfig(baseUrl) {
   const { configPath } = paths();
-  let content = await readTextIfExists(configPath);
+  let content = sanitizeCodexConfig(await readTextIfExists(configPath));
   content = removeTopLevelKey(content, 'openai_base_url');
   content = setTopLevelString(content, 'model_provider', API_SERVICE_PROVIDER_ID);
   content = removeProviderSection(content, API_SERVICE_PROVIDER_ID);
@@ -295,7 +302,7 @@ export async function readCodexQuickConfig() {
 
 export async function saveCodexQuickConfig({ contextWindow1m, autoCompactTokenLimit }) {
   const { configPath } = paths();
-  let content = await readTextIfExists(configPath);
+  let content = sanitizeCodexConfig(await readTextIfExists(configPath));
   content = setTopLevelValue(content, 'model_context_window', contextWindow1m ? CONTEXT_WINDOW_1M : null);
   const compact = Number(autoCompactTokenLimit || AUTO_COMPACT_DEFAULT_LIMIT);
   if (!Number.isFinite(compact) || compact <= 0) throw new Error('自动压缩阈值必须大于 0');
