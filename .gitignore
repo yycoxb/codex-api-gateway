@@ -45,3 +45,9 @@ Thumbs.db
 gh-gcm.cmd
 scripts/gh-gcm.ps1
 
+
+# mafei jumpbox MCP local runtime config/state
+config/mafei-jumpbox.json
+mcp/mafei-jumpbox-mcp/.state/
+__pycache__/
+*.py[cod]

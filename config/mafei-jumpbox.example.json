@@ -1,0 +1,40 @@
+﻿{
+  "mafei": {
+    "transport": "ssh",
+    "host": "mafei.tailnet.example.ts.net",
+    "user": "your-windows-user",
+    "port": 22,
+    "ssh_key_path": "%USERPROFILE%\\.ssh\\id_ed25519_mafei",
+    "default_workdir": "C:\\Users\\your-windows-user",
+    "allowed_workdirs": [
+      "C:\\Users\\your-windows-user"
+    ],
+    "staging_dir": "C:\\Users\\your-windows-user\\.mafei-jumpbox-mcp\\staging"
+  },
+  "ssh": {
+    "connect_timeout_seconds": 8,
+    "strict_host_key_checking": "accept-new",
+    "extra_options": []
+  },
+  "targets": {
+    "gpu-a": {
+      "ssh_alias": "gpu-a",
+      "host": "10.0.0.12",
+      "user": "ubuntu",
+      "port": 22,
+      "default_workdir": "/home/ubuntu",
+      "repo_root": "/home/ubuntu",
+      "allowed_workdirs": [
+        "/home/ubuntu",
+        "/data"
+      ],
+      "repo_workdirs": {
+        "myrepo": "/home/ubuntu/myrepo"
+      },
+      "remote_python": "python3"
+    }
+  },
+  "tunnels": {
+    "state_file": "E:\\codex-api-gateway\\mcp\\mafei-jumpbox-mcp\\.state\\tunnels.json"
+  }
+}

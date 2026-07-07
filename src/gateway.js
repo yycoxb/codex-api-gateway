@@ -1,5 +1,7 @@
 import http from 'node:http';
-import { execFile } from 'node:child_process';
+import https from 'node:https';
+import tls from 'node:tls';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1893,29 +1895,453 @@ function normalizeRemoteGatewayBaseUrl(value) {
   return url.toString().replace(/\/+$/, '');
 }
 
-async function testRemoteGatewayApi({ baseUrl, apiKey }) {
+function remoteApiHttpsRequestText(url, { method = 'GET', headers = {}, body = null, timeoutMs = 20000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const client = target.protocol === 'http:' ? http : https;
+    const bodyText = body == null ? null : String(body);
+    const requestHeaders = { ...headers };
+    if (bodyText != null && !Object.keys(requestHeaders).some((key) => key.toLowerCase() === 'content-length')) {
+      requestHeaders['content-length'] = Buffer.byteLength(bodyText);
+    }
+    const req = client.request({
+      method,
+      protocol: target.protocol,
+      hostname: target.hostname,
+      port: target.port || undefined,
+      path: `${target.pathname}${target.search}`,
+      headers: requestHeaders,
+      timeout: timeoutMs,
+    }, (response) => {
+      let text = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk) => {
+        text += chunk;
+      });
+      response.on('end', () => {
+        resolve({
+          ok: response.statusCode >= 200 && response.statusCode < 300,
+          status: response.statusCode,
+          statusText: response.statusMessage || '',
+          text,
+          transport: target.protocol === 'http:' ? 'http_fallback' : 'https_fallback',
+        });
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('remote API request timed out')));
+    req.on('error', reject);
+    if (bodyText != null) req.write(bodyText);
+    req.end();
+  });
+}
+
+let windowsProxyServerCache = null;
+
+function parseProxyServerText(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return null;
+  const parts = raw.split(';').map((part) => part.trim()).filter(Boolean);
+  const byScheme = new Map();
+  for (const part of parts) {
+    const eq = part.indexOf('=');
+    if (eq > 0) byScheme.set(part.slice(0, eq).toLowerCase(), part.slice(eq + 1).trim());
+  }
+  const selected = byScheme.get('https') || byScheme.get('http') || (parts[0].includes('=') ? parts[0].split('=').slice(1).join('=').trim() : parts[0]);
+  if (!selected || /^socks/i.test(selected)) return null;
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(selected) ? selected : `http://${selected}`;
+  try {
+    const url = new URL(withScheme);
+    const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
+    if (!url.hostname || !Number.isFinite(port) || port <= 0) return null;
+    return { host: url.hostname, port, protocol: url.protocol };
+  } catch {
+    return null;
+  }
+}
+
+async function loadWindowsProxyServer() {
+  if (windowsProxyServerCache !== null) return windowsProxyServerCache;
+  windowsProxyServerCache = false;
+  if (process.platform !== 'win32') return false;
+  try {
+    const { stdout } = await execFileAsync('reg.exe', [
+      'query',
+      'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+      '/v',
+      'ProxyServer',
+    ], { windowsHide: true, timeout: 3000, maxBuffer: 64 * 1024 });
+    const match = String(stdout || '').match(/ProxyServer\s+REG_\w+\s+(.+)\s*$/mi);
+    windowsProxyServerCache = parseProxyServerText(match?.[1] || '');
+  } catch {
+    windowsProxyServerCache = false;
+  }
+  return windowsProxyServerCache;
+}
+
+function remoteApiProxyHttpsRequestText(url, { method = 'GET', headers = {}, body = null, timeoutMs = 20000 } = {}, proxy) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    if (target.protocol !== 'https:') {
+      reject(new Error('proxy fallback only supports https remote API URLs'));
+      return;
+    }
+    const bodyText = body == null ? null : String(body);
+    const requestHeaders = { ...headers };
+    if (bodyText != null && !Object.keys(requestHeaders).some((key) => key.toLowerCase() === 'content-length')) {
+      requestHeaders['content-length'] = Buffer.byteLength(bodyText);
+    }
+    const targetPort = Number(target.port || 443);
+    const connectPath = `${target.hostname}:${targetPort}`;
+    const agent = new https.Agent({ keepAlive: false });
+    agent.createConnection = (_options, callback) => {
+      let settled = false;
+      const done = (error, socket) => {
+        if (settled) {
+          if (error) socket?.destroy?.();
+          return;
+        }
+        settled = true;
+        callback(error, socket);
+      };
+      const connectReq = http.request({
+        host: proxy.host,
+        port: proxy.port,
+        method: 'CONNECT',
+        path: connectPath,
+        headers: { host: connectPath },
+        timeout: timeoutMs,
+      });
+      connectReq.once('connect', (response, socket) => {
+        if (response.statusCode !== 200) {
+          socket.destroy();
+          done(new Error(`proxy CONNECT failed with HTTP ${response.statusCode}`));
+          return;
+        }
+        const tlsSocket = tls.connect({ socket, servername: target.hostname }, () => done(null, tlsSocket));
+        tlsSocket.once('error', done);
+      });
+      connectReq.once('timeout', () => connectReq.destroy(new Error('proxy CONNECT timed out')));
+      connectReq.once('error', done);
+      connectReq.end();
+    };
+    const req = https.request({
+      method,
+      hostname: target.hostname,
+      port: targetPort,
+      path: `${target.pathname}${target.search}`,
+      headers: requestHeaders,
+      timeout: timeoutMs,
+      agent,
+    }, (response) => {
+      let text = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk) => {
+        text += chunk;
+      });
+      response.on('end', () => {
+        agent.destroy();
+        resolve({
+          ok: response.statusCode >= 200 && response.statusCode < 300,
+          status: response.statusCode,
+          statusText: response.statusMessage || '',
+          text,
+          transport: 'windows_proxy',
+        });
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('remote API proxy request timed out')));
+    req.on('error', (error) => {
+      agent.destroy();
+      reject(error);
+    });
+    if (bodyText != null) req.write(bodyText);
+    req.end();
+  });
+}
+
+function remoteApiWindowsHttpClientRequestText(url, { method = 'GET', headers = {}, body = null, timeoutMs = 20000 } = {}) {
+  if (process.platform !== 'win32') return Promise.reject(new Error('Windows HttpClient fallback is unavailable'));
+  const script = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Net.Http
+$raw = [Console]::In.ReadToEnd()
+$request = $raw | ConvertFrom-Json
+$client = [System.Net.Http.HttpClient]::new()
+$client.Timeout = [TimeSpan]::FromMilliseconds([double]$request.timeoutMs)
+$message = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new([string]$request.method), [string]$request.url)
+$contentType = 'application/json'
+if ($request.headers) {
+  foreach ($prop in $request.headers.PSObject.Properties) {
+    $name = [string]$prop.Name
+    $value = [string]$prop.Value
+    if ([string]::IsNullOrWhiteSpace($name) -or $null -eq $prop.Value) { continue }
+    if ($name -ieq 'content-type') {
+      $contentType = $value
+      continue
+    }
+    [void]$message.Headers.TryAddWithoutValidation($name, $value)
+  }
+}
+if ($null -ne $request.body) {
+  $message.Content = [System.Net.Http.StringContent]::new([string]$request.body, [System.Text.Encoding]::UTF8, $contentType)
+}
+$response = $client.SendAsync($message).GetAwaiter().GetResult()
+$text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+$payload = @{
+  status = [int]$response.StatusCode
+  statusText = [string]$response.ReasonPhrase
+  text = [string]$text
+}
+[Console]::Out.Write(($payload | ConvertTo-Json -Compress -Depth 4))
+`;
+  return new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-Command',
+      script,
+    ], {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('Windows HttpClient fallback timed out'));
+    }, Math.max(Number(timeoutMs || 20000) + 5000, 10000));
+    timer.unref?.();
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+      if (stdout.length > 1024 * 1024) stdout = stdout.slice(-1024 * 1024);
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+      if (stderr.length > 64 * 1024) stderr = stderr.slice(-64 * 1024);
+    });
+    child.once('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        reject(new Error(sanitizeRemoteApiDiagnostic(stderr || `PowerShell exited with code ${code}`, 200)));
+        return;
+      }
+      try {
+        const parsed = JSON.parse(stdout || '{}');
+        const status = Number(parsed.status || 0);
+        resolve({
+          ok: status >= 200 && status < 300,
+          status,
+          statusText: String(parsed.statusText || ''),
+          text: String(parsed.text || ''),
+          transport: 'windows_httpclient',
+        });
+      } catch (error) {
+        reject(new Error(`invalid Windows HttpClient fallback response: ${sanitizeRemoteApiDiagnostic(error?.message || error, 120)}`));
+      }
+    });
+    child.stdin.end(JSON.stringify({
+      url,
+      method,
+      headers,
+      body: body == null ? null : String(body),
+      timeoutMs: Number(timeoutMs || 20000),
+    }));
+  });
+}
+
+async function remoteApiRequestText(url, { method = 'GET', headers = {}, body = null, timeoutMs = 20000 } = {}) {
+  const bodyText = body == null ? null : String(body);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const response = await fetch(url, {
+      method,
+      headers,
+      body: bodyText,
+      signal: controller.signal,
+    });
+    return {
+      ok: response.ok,
+      status: response.status,
+      statusText: response.statusText,
+      text: await response.text(),
+      transport: 'fetch',
+    };
+  } catch (error) {
+    const fetchError = sanitizeRemoteApiDiagnostic(
+      `${error?.cause?.code || error?.name || 'fetch'} ${error?.cause?.message || error?.message || error}`,
+      160,
+    );
+    try {
+      const fallback = await remoteApiHttpsRequestText(url, { method, headers, body: bodyText, timeoutMs });
+      return { ...fallback, fetchError };
+    } catch (directFallbackError) {
+      const directError = sanitizeRemoteApiDiagnostic(directFallbackError?.message || directFallbackError, 160);
+      const proxy = await loadWindowsProxyServer();
+      if (proxy) {
+        try {
+          const proxyFallback = await remoteApiProxyHttpsRequestText(url, { method, headers, body: bodyText, timeoutMs }, proxy);
+          return { ...proxyFallback, fetchError, directError };
+        } catch (proxyError) {
+          const proxyFallbackError = sanitizeRemoteApiDiagnostic(proxyError?.message || proxyError, 160);
+          try {
+            const windowsFallback = await remoteApiWindowsHttpClientRequestText(url, { method, headers, body: bodyText, timeoutMs });
+            return { ...windowsFallback, fetchError, directError, proxyError: proxyFallbackError };
+          } catch (windowsError) {
+            throw new Error(`${fetchError}; fallback failed: ${directError}; proxy fallback failed: ${proxyFallbackError}; Windows HttpClient fallback failed: ${sanitizeRemoteApiDiagnostic(windowsError?.message || windowsError, 160)}`);
+          }
+        }
+      }
+      try {
+        const windowsFallback = await remoteApiWindowsHttpClientRequestText(url, { method, headers, body: bodyText, timeoutMs });
+        return { ...windowsFallback, fetchError, directError };
+      } catch (windowsError) {
+        throw new Error(`${fetchError}; fallback failed: ${directError}; Windows HttpClient fallback failed: ${sanitizeRemoteApiDiagnostic(windowsError?.message || windowsError, 160)}`);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function sanitizeRemoteApiDiagnostic(value, limit = 240) {
+  return String(value || '')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/ig, 'Bearer [redacted]')
+    .replace(/sk-[A-Za-z0-9_-]{8,}/ig, 'sk-[redacted]')
+    .replace(/[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g, '[jwt-redacted]')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, limit);
+}
+
+function remoteApiErrorText(parsed, text, fallback) {
+  const error = parsed?.error;
+  const candidates = [
+    typeof error === 'string' ? error : null,
+    error && typeof error.message === 'string' ? error.message : null,
+    typeof parsed?.message === 'string' ? parsed.message : null,
+    typeof parsed?.detail === 'string' ? parsed.detail : null,
+    text,
+    fallback,
+  ];
+  return sanitizeRemoteApiDiagnostic(candidates.find((item) => item && String(item).trim()) || 'remote API request failed');
+}
+
+function modelIdsFromRemoteModelsResponse(parsed) {
+  const source = Array.isArray(parsed?.data) ? parsed.data : (Array.isArray(parsed?.models) ? parsed.models : []);
+  return source
+    .map((item) => String(item?.id || item?.model || item || '').trim())
+    .filter(Boolean);
+}
+
+function chooseCompatibilityTestModel(models, preferred) {
+  const normalizedPreferred = String(preferred || '').trim();
+  if (normalizedPreferred) return normalizedPreferred;
+  const available = new Set(models);
+  const candidates = [
+    'gpt-5.1-codex',
+    'gpt-5-codex',
+    'gpt-5.1',
+    'gpt-5',
+    'gpt-4.1',
+    'gpt-4.1-mini',
+    'gpt-4o',
+    'gpt-4o-mini',
+  ];
+  return candidates.find((model) => available.has(model)) || models[0] || 'gpt-4.1-mini';
+}
+
+async function runRemoteResponsesCompatibilityTest({ baseUrl, apiKey, model }) {
+  const selectedModel = String(model || 'gpt-4.1-mini').trim() || 'gpt-4.1-mini';
+  const startedAt = Date.now();
+  const response = await remoteApiRequestText(`${baseUrl}/responses`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      accept: 'application/json',
+      'content-type': 'application/json',
+      'x-codex-beta-features': 'responses',
+    },
+    body: JSON.stringify({
+      model: selectedModel,
+      input: 'ping',
+      max_output_tokens: 8,
+      stream: false,
+    }),
+  });
+  const text = response.text;
+  let parsed = null;
+  try { parsed = text ? JSON.parse(text) : null; } catch {}
+  return {
+    ok: response.ok,
+    endpoint: '/responses',
+    model: selectedModel,
+    statusCode: response.status,
+    transport: response.transport,
+    fetchError: response.fetchError || null,
+    directError: response.directError || null,
+    proxyError: response.proxyError || null,
+    latencyMs: Date.now() - startedAt,
+    outputPreview: response.ok ? extractHealthOutputPreview(parsed) : null,
+    error: response.ok ? null : remoteApiErrorText(parsed, text, response.statusText),
+  };
+}
+
+async function testRemoteGatewayApi({ baseUrl, apiKey, compatibility = false, compatibilityModel = null }) {
   const normalizedBaseUrl = normalizeRemoteGatewayBaseUrl(baseUrl);
   const key = String(apiKey || '').trim();
   if (!key) throw new Error('missing remote Gateway API Key');
   const startedAt = Date.now();
-  const response = await fetch(`${normalizedBaseUrl}/models`, {
+  const response = await remoteApiRequestText(`${normalizedBaseUrl}/models`, {
     method: 'GET',
     headers: {
       authorization: `Bearer ${key}`,
       accept: 'application/json',
     },
   });
-  const text = await response.text();
+  const text = response.text;
   let parsed = null;
   try { parsed = text ? JSON.parse(text) : null; } catch {}
-  return {
+  const modelIds = modelIdsFromRemoteModelsResponse(parsed);
+  const result = {
     ok: response.ok,
     baseUrl: normalizedBaseUrl,
     statusCode: response.status,
+    transport: response.transport,
+    fetchError: response.fetchError || null,
+    directError: response.directError || null,
+    proxyError: response.proxyError || null,
     latencyMs: Date.now() - startedAt,
-    modelCount: Array.isArray(parsed?.data) ? parsed.data.length : (Array.isArray(parsed?.models) ? parsed.models.length : null),
-    error: response.ok ? null : String(parsed?.error || parsed?.message || text || response.statusText || 'remote Gateway request failed').slice(0, 240),
+    modelCount: modelIds.length || null,
+    compatibilityTested: false,
+    compatibility: null,
+    error: response.ok ? null : remoteApiErrorText(parsed, text, response.statusText),
   };
+  if (!response.ok || !compatibility) return result;
+
+  const selectedModel = chooseCompatibilityTestModel(modelIds, compatibilityModel);
+  const compatibilityResult = await runRemoteResponsesCompatibilityTest({
+    baseUrl: normalizedBaseUrl,
+    apiKey: key,
+    model: selectedModel,
+  });
+  result.compatibilityTested = true;
+  result.compatibility = compatibilityResult;
+  result.ok = Boolean(result.ok && compatibilityResult.ok);
+  if (!compatibilityResult.ok) result.error = compatibilityResult.error || 'remote Responses API compatibility test failed';
+  return result;
 }
 
 async function handleRemoteGatewayTest(req, res) {
@@ -1924,6 +2350,8 @@ async function handleRemoteGatewayTest(req, res) {
   return jsonResponse(res, 200, await testRemoteGatewayApi({
     baseUrl: payload.baseUrl,
     apiKey: payload.apiKey,
+    compatibility: payload.compatibility === true,
+    compatibilityModel: payload.compatibilityModel,
   }));
 }
 
@@ -1933,6 +2361,8 @@ async function handleCodexAppRemoteApiService(req, res) {
   const test = await testRemoteGatewayApi({
     baseUrl: payload.baseUrl,
     apiKey: payload.apiKey,
+    compatibility: payload.compatibility === true,
+    compatibilityModel: payload.compatibilityModel,
   });
   if (!test.ok) return jsonResponse(res, 400, test);
   const result = await activateCodexApiService({

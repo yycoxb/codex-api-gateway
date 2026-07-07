@@ -7,6 +7,9 @@ import { nowMs } from './utils.js';
 const DEFAULT_PROVIDER_ID = 'openai';
 const CONFIG_FILE = 'config.toml';
 const STATE_DB_FILE = 'state_5.sqlite';
+const SQLITE_DIR_NAME = 'sqlite';
+const PREFERRED_SQLITE_DB_FILE = 'codex-dev.db';
+const SESSION_INDEX_FILE = 'session_index.jsonl';
 const SESSION_DIRS = ['sessions', 'archived_sessions'];
 const BACKUP_ROOT_DIR = path.join('backups', 'session-visibility-repair');
 const BACKUP_KEEP_COUNT = 10;
@@ -18,6 +21,61 @@ async function exists(file) {
   } catch {
     return false;
   }
+}
+
+function sqliteSidecarPaths(dbPath) {
+  return [`${dbPath}-wal`, `${dbPath}-shm`];
+}
+
+function sqliteRelativePath(dataDir, dbPath) {
+  return path.relative(dataDir, dbPath);
+}
+
+function isSqliteCandidateName(name) {
+  return ['.db', '.sqlite', '.sqlite3'].includes(path.extname(String(name || '')).toLowerCase());
+}
+
+function tableColumnNames(db, tableName) {
+  try {
+    return new Set(db.prepare(`PRAGMA table_info(${tableName})`).all().map((row) => String(row?.name || '')));
+  } catch {
+    return new Set();
+  }
+}
+
+function isCodexSessionDb(dbPath) {
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const hasThreads = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'threads' LIMIT 1").get());
+    if (!hasThreads) return false;
+    return tableColumnNames(db, 'threads').has('model_provider');
+  } catch {
+    return false;
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}
+
+async function codexSessionDbPaths(dataDir) {
+  const candidates = [];
+  const sqliteDir = path.join(dataDir, SQLITE_DIR_NAME);
+  const entries = await fs.readdir(sqliteDir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isFile() || !isSqliteCandidateName(entry.name)) continue;
+    const dbPath = path.join(sqliteDir, entry.name);
+    if (isCodexSessionDb(dbPath)) candidates.push(dbPath);
+  }
+  candidates.sort((a, b) => {
+    const aPreferred = path.basename(a).toLowerCase() === PREFERRED_SQLITE_DB_FILE;
+    const bPreferred = path.basename(b).toLowerCase() === PREFERRED_SQLITE_DB_FILE;
+    if (aPreferred !== bPreferred) return aPreferred ? -1 : 1;
+    return a.localeCompare(b);
+  });
+
+  const legacy = path.join(dataDir, STATE_DB_FILE);
+  if (await exists(legacy) && isCodexSessionDb(legacy)) candidates.push(legacy);
+  return [...new Set(candidates)];
 }
 
 function timestampForPath() {
@@ -163,7 +221,7 @@ async function pruneBackupDirs(backupRoot, keepCount = BACKUP_KEEP_COUNT) {
   return pruned;
 }
 
-async function backupFiles(dataDir, rolloutChanges, includeSqlite, targetProvider) {
+async function backupFiles(dataDir, rolloutChanges, includeSqlite, includeSessionIndex, targetProvider) {
   const { backupRoot, backupDir } = await createBackupDir(dataDir);
   const files = [];
 
@@ -173,11 +231,21 @@ async function backupFiles(dataDir, rolloutChanges, includeSqlite, targetProvide
 
   const sqliteBackups = [];
   if (includeSqlite) {
-    for (const name of [STATE_DB_FILE, `${STATE_DB_FILE}-wal`, `${STATE_DB_FILE}-shm`]) {
-      const copied = await copyIfExists(path.join(dataDir, name), path.join(backupDir, name));
-      if (copied) sqliteBackups.push(name);
+    for (const dbPath of await codexSessionDbPaths(dataDir)) {
+      const relative = sqliteRelativePath(dataDir, dbPath);
+      if (await copyIfExists(dbPath, path.join(backupDir, relative))) sqliteBackups.push(relative);
+      for (const sidecar of sqliteSidecarPaths(dbPath)) {
+        const sidecarRelative = sqliteRelativePath(dataDir, sidecar);
+        if (await copyIfExists(sidecar, path.join(backupDir, sidecarRelative))) {
+          sqliteBackups.push(sidecarRelative);
+        }
+      }
     }
   }
+
+  const sessionIndexBackedUp = includeSessionIndex
+    ? await copyIfExists(path.join(dataDir, SESSION_INDEX_FILE), path.join(backupDir, SESSION_INDEX_FILE))
+    : false;
 
   await fs.writeFile(path.join(backupDir, 'manifest.json'), `${JSON.stringify({
     instanceRoot: dataDir,
@@ -193,6 +261,7 @@ async function backupFiles(dataDir, rolloutChanges, includeSqlite, targetProvide
       updatedFirstLine: change.updatedFirstLine,
     })),
     sqliteBackups,
+    sessionIndexBackedUp,
   }, null, 2)}\n`, 'utf8');
 
   const prunedBackupDirs = await pruneBackupDirs(backupRoot, BACKUP_KEEP_COUNT);
@@ -212,8 +281,7 @@ async function rewriteRolloutProvider(change) {
   await fs.rename(temp, change.absolutePath);
 }
 
-function sqliteCounts(dataDir, targetProvider) {
-  const dbPath = path.join(dataDir, STATE_DB_FILE);
+function sqliteCount(dbPath, targetProvider) {
   const db = new DatabaseSync(dbPath);
   try {
     db.exec('PRAGMA busy_timeout = 3000');
@@ -224,8 +292,21 @@ function sqliteCounts(dataDir, targetProvider) {
   }
 }
 
-function updateSqliteProvider(dataDir, targetProvider) {
-  const dbPath = path.join(dataDir, STATE_DB_FILE);
+async function sqliteCounts(dataDir, targetProvider) {
+  const databases = [];
+  let total = 0;
+  for (const dbPath of await codexSessionDbPaths(dataDir)) {
+    const count = sqliteCount(dbPath, targetProvider);
+    total += count;
+    databases.push({
+      database: sqliteRelativePath(dataDir, dbPath),
+      count,
+    });
+  }
+  return { total, databases };
+}
+
+function updateOneSqliteProvider(dbPath, targetProvider) {
   const db = new DatabaseSync(dbPath);
   try {
     db.exec('PRAGMA busy_timeout = 3000');
@@ -237,6 +318,77 @@ function updateSqliteProvider(dataDir, targetProvider) {
   }
 }
 
+async function updateSqliteProvider(dataDir, targetProvider) {
+  const databases = [];
+  let total = 0;
+  for (const dbPath of await codexSessionDbPaths(dataDir)) {
+    const updated = updateOneSqliteProvider(dbPath, targetProvider);
+    total += updated;
+    databases.push({
+      database: sqliteRelativePath(dataDir, dbPath),
+      updated,
+    });
+  }
+  return { total, databases };
+}
+
+function sessionIndexProvider(row) {
+  return row?.model_provider || row?.modelProvider || row?.provider || '';
+}
+
+async function countSessionIndexProviderMismatches(dataDir, targetProvider) {
+  const indexPath = path.join(dataDir, SESSION_INDEX_FILE);
+  if (!(await exists(indexPath))) return 0;
+  const content = await fs.readFile(indexPath, 'utf8').catch(() => '');
+  let count = 0;
+  for (const line of content.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && sessionIndexProvider(parsed) !== targetProvider) {
+        count += 1;
+      }
+    } catch {
+      // Ignore malformed rows; do not expose their content.
+    }
+  }
+  return count;
+}
+
+async function updateSessionIndexProvider(dataDir, targetProvider) {
+  const indexPath = path.join(dataDir, SESSION_INDEX_FILE);
+  if (!(await exists(indexPath))) return { updated: 0, malformed: 0, exists: false };
+  const content = await fs.readFile(indexPath, 'utf8').catch(() => '');
+  const lines = [];
+  let updated = 0;
+  let malformed = 0;
+
+  for (const line of content.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        lines.push(line);
+        continue;
+      }
+      const previous = sessionIndexProvider(parsed);
+      if (previous !== targetProvider) {
+        parsed.model_provider = targetProvider;
+        if (Object.prototype.hasOwnProperty.call(parsed, 'modelProvider')) parsed.modelProvider = targetProvider;
+        if (Object.prototype.hasOwnProperty.call(parsed, 'provider')) parsed.provider = targetProvider;
+        updated += 1;
+      }
+      lines.push(JSON.stringify(parsed));
+    } catch {
+      malformed += 1;
+      lines.push(line);
+    }
+  }
+
+  if (updated > 0) await fs.writeFile(indexPath, `${lines.join('\n')}${lines.length ? '\n' : ''}`, 'utf8');
+  return { updated, malformed, exists: true };
+}
+
 export async function repairSessionVisibility({
   dataDir = codexHome(),
   targetProvider = null,
@@ -245,11 +397,11 @@ export async function repairSessionVisibility({
   const startedAt = nowMs();
   const resolvedDataDir = path.resolve(dataDir);
   const provider = targetProvider || await readTargetProvider(resolvedDataDir);
-  const dbPath = path.join(resolvedDataDir, STATE_DB_FILE);
   const rolloutChanges = rewriteRollouts ? await collectRolloutProviderChanges(resolvedDataDir, provider) : [];
-  const sqliteRowsToUpdate = await exists(dbPath) ? sqliteCounts(resolvedDataDir, provider) : 0;
+  const sqliteRowsToUpdate = await sqliteCounts(resolvedDataDir, provider);
+  const sessionIndexRowsToUpdate = await countSessionIndexProviderMismatches(resolvedDataDir, provider);
 
-  if (!rolloutChanges.length && sqliteRowsToUpdate === 0) {
+  if (!rolloutChanges.length && sqliteRowsToUpdate.total === 0 && sessionIndexRowsToUpdate === 0) {
     return {
       ok: true,
       changed: false,
@@ -257,6 +409,8 @@ export async function repairSessionVisibility({
       targetProvider: provider,
       changedRolloutFileCount: 0,
       updatedSqliteRowCount: 0,
+      sqliteDatabases: sqliteRowsToUpdate.databases,
+      updatedSessionIndexRowCount: 0,
       rewriteRollouts,
       rolloutRewriteSkipped: !rewriteRollouts,
       backupDir: null,
@@ -266,15 +420,25 @@ export async function repairSessionVisibility({
     };
   }
 
-  const backup = await backupFiles(resolvedDataDir, rolloutChanges, sqliteRowsToUpdate > 0, provider);
+  const backup = await backupFiles(
+    resolvedDataDir,
+    rolloutChanges,
+    sqliteRowsToUpdate.total > 0,
+    sessionIndexRowsToUpdate > 0,
+    provider,
+  );
   const backupDir = backup.backupDir;
-  let updatedSqliteRowCount = 0;
+  let sqliteUpdate = { total: 0, databases: [] };
+  let sessionIndexUpdate = { updated: 0, malformed: 0, exists: false };
   try {
-    if (sqliteRowsToUpdate > 0) {
-      updatedSqliteRowCount = updateSqliteProvider(resolvedDataDir, provider);
+    if (sqliteRowsToUpdate.total > 0) {
+      sqliteUpdate = await updateSqliteProvider(resolvedDataDir, provider);
     }
     for (const change of rolloutChanges) {
       await rewriteRolloutProvider(change);
+    }
+    if (sessionIndexRowsToUpdate > 0) {
+      sessionIndexUpdate = await updateSessionIndexProvider(resolvedDataDir, provider);
     }
   } catch (err) {
     throw new Error(`repair failed after backup=${backupDir}: ${err?.message || err}`);
@@ -286,7 +450,10 @@ export async function repairSessionVisibility({
     dataDir: resolvedDataDir,
     targetProvider: provider,
     changedRolloutFileCount: rolloutChanges.length,
-    updatedSqliteRowCount,
+    updatedSqliteRowCount: sqliteUpdate.total,
+    sqliteDatabases: sqliteUpdate.databases,
+    updatedSessionIndexRowCount: sessionIndexUpdate.updated,
+    malformedSessionIndexRowCount: sessionIndexUpdate.malformed,
     rewriteRollouts,
     rolloutRewriteSkipped: !rewriteRollouts,
     backupDir,
@@ -296,6 +463,6 @@ export async function repairSessionVisibility({
     backupKeepCount: BACKUP_KEEP_COUNT,
     startedAt,
     finishedAt: nowMs(),
-    message: `repaired session visibility: rollout=${rolloutChanges.length}, sqlite=${updatedSqliteRowCount}`,
+    message: `repaired session visibility: rollout=${rolloutChanges.length}, sqlite=${sqliteUpdate.total}, session_index=${sessionIndexUpdate.updated}`,
   };
 }

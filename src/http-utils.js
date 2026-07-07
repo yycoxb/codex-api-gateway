@@ -76,7 +76,6 @@ const CODEX_CLIENT_REASONING_LEVELS = [
   { effort: 'low', description: 'Fast responses with lighter reasoning' },
   { effort: 'medium', description: 'Balances speed and reasoning depth for everyday tasks' },
   { effort: 'high', description: 'Greater reasoning depth for complex problems' },
-  { effort: 'xhigh', description: 'Extra high reasoning depth for complex problems' },
 ];
 
 const CODEX_CLIENT_DISPLAY_NAMES = new Map([

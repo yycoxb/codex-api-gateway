@@ -714,7 +714,8 @@ function decorateVisibility(item, currentModelProvider) {
   const indexCwdMissing = Boolean(item.threadRowExists && item.indexRowExists && expectedCwd && !indexedCwd);
   const indexCwdMismatch = Boolean(item.threadRowExists && item.indexRowExists && expectedCwd && indexedCwd && expectedCwd !== indexedCwd);
   const sqliteMissing = Boolean(!item.threadRowExists && item.fileExists);
-  const visibilityMismatch = providerMismatch || fileProviderMismatch || indexProviderMismatch || indexProviderMissing || indexMissing || indexArchivedMismatch || indexCwdMissing || indexCwdMismatch || sqliteMissing;
+  const userEventMissing = Boolean(item.threadRowExists && likelyUserVisibleThread && !item.hasUserEvent);
+  const visibilityMismatch = providerMismatch || sqliteMissing;
   return {
     ...item,
     effectiveModelProvider: provider,
@@ -728,13 +729,13 @@ function decorateVisibility(item, currentModelProvider) {
     indexCwdMissing,
     indexCwdMismatch,
     sqliteMissing,
-    userEventMissing: Boolean(item.threadRowExists && likelyUserVisibleThread && !item.hasUserEvent),
+    userEventMissing,
     isSubagentThread: subagentThread,
     likelyUserVisibleThread,
     canRefreshSidebar: Boolean(!archived && item.threadRowExists && likelyUserVisibleThread),
-    visibleInCurrentProvider: Boolean(!archived && !visibilityMismatch && !(item.threadRowExists && likelyUserVisibleThread && !item.hasUserEvent)),
-    sidebarVisibleInCurrentProvider: Boolean(!archived && likelyUserVisibleThread && !visibilityMismatch && !(item.threadRowExists && !item.hasUserEvent)),
-    canRepairVisibility: Boolean(!archived && likelyUserVisibleThread && (item.threadRowExists || item.fileExists) && (visibilityMismatch || (item.threadRowExists && !item.hasUserEvent))),
+    visibleInCurrentProvider: Boolean(!archived && item.threadRowExists && !providerMismatch),
+    sidebarVisibleInCurrentProvider: Boolean(!archived && likelyUserVisibleThread && item.threadRowExists && !providerMismatch),
+    canRepairVisibility: Boolean(!archived && likelyUserVisibleThread && (item.threadRowExists || item.fileExists) && visibilityMismatch),
     visibilityStatus: archived ? 'archived' : (subagentThread ? 'child_thread' : (visibilityMismatch ? 'metadata_mismatch' : 'visible')),
   };
 }
@@ -1390,18 +1391,9 @@ export async function repairCodexSessionVisibility({ sessionIds = [], targetProv
       continue;
     }
     const provider = effectiveProvider(item);
-    const fileProviderMismatch = Boolean(item.fileModelProvider && item.fileModelProvider !== currentModelProvider);
-    const indexProviderMismatch = Boolean(item.indexModelProvider && item.indexModelProvider !== currentModelProvider);
-    const indexProviderMissing = Boolean(item.indexRowExists && !item.indexModelProvider);
-    const indexMissing = Boolean(!item.indexRowExists);
-    const indexArchivedMismatch = Boolean(item.indexArchived);
-    const expectedCwd = comparablePath(item.cwd);
-    const indexedCwd = comparablePath(item.indexCwd);
-    const indexCwdMissing = Boolean(item.indexRowExists && expectedCwd && !indexedCwd);
-    const indexCwdMismatch = Boolean(item.indexRowExists && expectedCwd && indexedCwd && expectedCwd !== indexedCwd);
+    const providerMismatch = Boolean(provider !== currentModelProvider);
     const sqliteMissing = Boolean(!item.threadRowExists && item.fileExists);
-    const userEventMissing = Boolean(item.threadRowExists && isLikelyUserVisibleThread(item) && !item.hasUserEvent);
-    if (provider === currentModelProvider && !fileProviderMismatch && !indexProviderMismatch && !indexProviderMissing && !indexMissing && !indexArchivedMismatch && !indexCwdMissing && !indexCwdMismatch && !sqliteMissing && !userEventMissing) {
+    if (!providerMismatch && !sqliteMissing) {
       rejected.push({ id: item.shortId || shortId(id), reason: 'already_visible' });
       continue;
     }

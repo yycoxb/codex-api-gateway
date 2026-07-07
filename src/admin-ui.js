@@ -1160,6 +1160,14 @@ export function renderAdminHtml() {
       align-items: start;
     }
 
+    .overview-side-column {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 16px;
+      align-items: start;
+      min-width: 0;
+    }
+
     .gateway-access-card {
       height: auto;
       min-height: 0;
@@ -3517,9 +3525,17 @@ export function renderAdminHtml() {
               <select class="input" id="apiServiceTargetMode">
                 <option value="local">本机 API 服务</option>
                 <option value="remote">另一台电脑 API</option>
+                <option value="anyrouter">第三方中转站</option>
               </select>
             </div>
             <div id="apiRemoteGatewayBox" style="display:none">
+              <div class="config-row" id="apiRelayPresetRow" style="display:none">
+                <div class="label">中转站</div>
+                <select class="input" id="apiRelayPresetSelect">
+                  <option value="anyrouter">AnyRouter 中转站</option>
+                  <option value="flyli">FlyLi NewAPI 中转站</option>
+                </select>
+              </div>
               <div class="config-row">
                 <div class="label">远程地址</div>
                 <input class="input" id="apiRemoteGatewayBaseUrl" placeholder="http://100.81.61.119:18080/v1" />
@@ -3560,6 +3576,7 @@ export function renderAdminHtml() {
         <div id="accountsList" class="as-contents"></div>
         </div>
 
+        <aside class="overview-side-column">
         <section class="ghcp-account-card gateway-access-card" id="gatewayAccessBox">
           <span class="card-light-follow" aria-hidden="true"></span>
           <div class="card-head">
@@ -3596,6 +3613,8 @@ export function renderAdminHtml() {
             <span class="footer-note" id="gatewayListenFooter">仅监听 127.0.0.1</span>
           </div>
         </section>
+
+        </aside>
       </div>
     </section>
 
@@ -3809,8 +3828,10 @@ export function renderAdminHtml() {
               <button id="refreshSessionsBtn">${icons.refresh} 刷新</button>
               <button id="selectAllSessionsBtn">全选可删</button>
               <button id="selectRepairableSessionsBtn">全选可修复</button>
+              <button id="selectRefreshableSessionsBtn">全选可刷新</button>
               <button id="clearSessionSelectionBtn">清空</button>
               <button id="repairSelectedSessionsBtn">${icons.play} 修复可见性</button>
+              <button id="refreshSelectedSessionsSidebarBtn">${icons.refresh} 刷新侧栏</button>
               <button class="danger" id="deleteSelectedSessionsBtn">${icons.trash} 删除选中</button>
             </div>
           </div>
@@ -4175,6 +4196,26 @@ const ACCOUNT_ORDER_STORAGE_KEY = 'codex-api-gateway.account-order.v1';
 const REMOTE_GATEWAY_BASE_URL_STORAGE_KEY = 'codex-api-gateway.remote-base-url.v1';
 const REMOTE_GATEWAY_API_KEY_STORAGE_KEY = 'codex-api-gateway.remote-api-key.v1';
 const REMOTE_GATEWAY_REMEMBER_KEY_STORAGE_KEY = 'codex-api-gateway.remote-remember-key.v1';
+const ANYROUTER_BASE_URL = 'https://anyrouter.top/v1';
+const ANYROUTER_API_KEY_STORAGE_KEY = 'codex-api-gateway.anyrouter-api-key.v1';
+const ANYROUTER_REMEMBER_KEY_STORAGE_KEY = 'codex-api-gateway.anyrouter-remember-key.v1';
+const RELAY_PRESET_STORAGE_KEY = 'codex-api-gateway.relay-preset.v1';
+const RELAY_PRESETS = [
+  {
+    id: 'anyrouter',
+    label: 'AnyRouter 中转站',
+    baseUrl: ANYROUTER_BASE_URL,
+    apiKeyStorageKey: ANYROUTER_API_KEY_STORAGE_KEY,
+    rememberKeyStorageKey: ANYROUTER_REMEMBER_KEY_STORAGE_KEY,
+  },
+  {
+    id: 'flyli',
+    label: 'FlyLi NewAPI 中转站',
+    baseUrl: 'https://newapi.flyli.cn/v1',
+    apiKeyStorageKey: 'codex-api-gateway.flyli-api-key.v1',
+    rememberKeyStorageKey: 'codex-api-gateway.flyli-remember-key.v1',
+  },
+];
 const RUNTIME_ACTIVITY_HOLD_MS = 12000;
 const API_EQUIVALENT_PRICING = {
   model: 'GPT-5.5',
@@ -4338,68 +4379,171 @@ function saveRemoteGatewayBaseUrl(value) {
   }
 }
 
-function shouldRememberRemoteGatewayKey() {
+function relayPresetById(id) {
+  const normalized = String(id || '').trim().toLowerCase();
+  return RELAY_PRESETS.find(function(item) { return item.id === normalized; }) || RELAY_PRESETS[0];
+}
+
+function loadRelayPresetId() {
   try {
-    return localStorage.getItem(REMOTE_GATEWAY_REMEMBER_KEY_STORAGE_KEY) === '1';
+    return relayPresetById(localStorage.getItem(RELAY_PRESET_STORAGE_KEY)).id;
+  } catch {
+    return RELAY_PRESETS[0].id;
+  }
+}
+
+function saveRelayPresetId(id) {
+  try {
+    localStorage.setItem(RELAY_PRESET_STORAGE_KEY, relayPresetById(id).id);
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function selectedRelayPreset() {
+  const select = $('apiRelayPresetSelect');
+  if (select) {
+    if (select.dataset.initialized !== '1') {
+      select.value = loadRelayPresetId();
+      select.dataset.initialized = '1';
+    }
+    return relayPresetById(select.value);
+  }
+  return relayPresetById(loadRelayPresetId());
+}
+
+function relayPresetFromExternalMode(mode) {
+  const value = String(mode || '').trim();
+  if (value === 'anyrouter') return relayPresetById('anyrouter');
+  if (value.startsWith('relay:')) return relayPresetById(value.slice('relay:'.length));
+  return null;
+}
+
+function externalApiKeyStorageKeys(mode) {
+  const preset = relayPresetFromExternalMode(mode);
+  return preset
+    ? { remember: preset.rememberKeyStorageKey, key: preset.apiKeyStorageKey }
+    : { remember: REMOTE_GATEWAY_REMEMBER_KEY_STORAGE_KEY, key: REMOTE_GATEWAY_API_KEY_STORAGE_KEY };
+}
+
+function shouldRememberExternalApiKey(mode) {
+  const keys = externalApiKeyStorageKeys(mode);
+  try {
+    return localStorage.getItem(keys.remember) === '1';
   } catch {
     return false;
   }
 }
 
-function loadRemoteGatewayApiKey() {
-  if (!shouldRememberRemoteGatewayKey()) return '';
+function loadExternalApiKey(mode) {
+  if (!shouldRememberExternalApiKey(mode)) return '';
+  const keys = externalApiKeyStorageKeys(mode);
   try {
-    return localStorage.getItem(REMOTE_GATEWAY_API_KEY_STORAGE_KEY) || '';
+    return localStorage.getItem(keys.key) || '';
   } catch {
     return '';
   }
 }
 
-function setRememberRemoteGatewayKey(remember, apiKey) {
+function setRememberExternalApiKey(mode, remember, apiKey) {
+  const keys = externalApiKeyStorageKeys(mode);
   try {
     if (remember) {
-      localStorage.setItem(REMOTE_GATEWAY_REMEMBER_KEY_STORAGE_KEY, '1');
+      localStorage.setItem(keys.remember, '1');
       const text = String(apiKey || '').trim();
-      if (text) localStorage.setItem(REMOTE_GATEWAY_API_KEY_STORAGE_KEY, text);
+      if (text) localStorage.setItem(keys.key, text);
     } else {
-      localStorage.removeItem(REMOTE_GATEWAY_REMEMBER_KEY_STORAGE_KEY);
-      localStorage.removeItem(REMOTE_GATEWAY_API_KEY_STORAGE_KEY);
+      localStorage.removeItem(keys.remember);
+      localStorage.removeItem(keys.key);
     }
   } catch {
     // ignore storage failures
   }
 }
 
+function shouldRememberRemoteGatewayKey() {
+  return shouldRememberExternalApiKey('remote');
+}
+
+function loadRemoteGatewayApiKey() {
+  return loadExternalApiKey('remote');
+}
+
+function setRememberRemoteGatewayKey(remember, apiKey) {
+  setRememberExternalApiKey('remote', remember, apiKey);
+}
+
 function syncRemoteGatewayRememberControls() {
-  const remember = shouldRememberRemoteGatewayKey();
-  const savedKey = loadRemoteGatewayApiKey();
-  ['apiRemoteGatewayRememberKey', 'remoteGatewayRememberKey'].forEach(function(id) {
-    if ($(id)) $(id).checked = remember;
-  });
-  ['apiRemoteGatewayApiKey', 'remoteGatewayApiKey'].forEach(function(id) {
-    if ($(id) && !$(id).value && savedKey) $(id).value = savedKey;
-  });
+  const apiMode = selectedApiServiceTargetMode() === 'anyrouter' ? externalApiModeForSource('apiCard') : 'remote';
+  const syncPair = function(inputId, rememberId, mode) {
+    const remember = shouldRememberExternalApiKey(mode);
+    const savedKey = loadExternalApiKey(mode);
+    if ($(rememberId)) $(rememberId).checked = remember;
+    if ($(inputId)) {
+      if ($(inputId).dataset.keyMode !== mode) {
+        $(inputId).value = savedKey || '';
+        $(inputId).dataset.keyMode = mode;
+      } else if (!$(inputId).value && savedKey) {
+        $(inputId).value = savedKey;
+      }
+    }
+  };
+  syncPair('apiRemoteGatewayApiKey', 'apiRemoteGatewayRememberKey', apiMode);
+  syncPair('remoteGatewayApiKey', 'remoteGatewayRememberKey', 'remote');
 }
 
 function selectedApiServiceTargetMode() {
   const select = $('apiServiceTargetMode');
-  return select && select.value === 'remote' ? 'remote' : 'local';
+  const value = select ? select.value : '';
+  return value === 'remote' || value === 'anyrouter' ? value : 'local';
+}
+
+function externalApiModeForSource(source) {
+  return source === 'apiCard' && selectedApiServiceTargetMode() === 'anyrouter'
+    ? ('relay:' + selectedRelayPreset().id)
+    : 'remote';
+}
+
+function externalApiLabel(mode) {
+  const preset = relayPresetFromExternalMode(mode);
+  return preset ? preset.label : '\u8fdc\u7a0b Gateway';
+}
+
+function externalApiBaseUrlForMode(mode) {
+  const preset = relayPresetFromExternalMode(mode);
+  return preset ? preset.baseUrl : null;
 }
 
 function syncApiServiceTargetMode() {
-  const remote = selectedApiServiceTargetMode() === 'remote';
+  const mode = selectedApiServiceTargetMode();
+  const remote = mode !== 'local';
+  const relay = mode === 'anyrouter';
+  const relayPreset = selectedRelayPreset();
+  if ($('apiRelayPresetSelect')) $('apiRelayPresetSelect').value = relayPreset.id;
+  if ($('apiRelayPresetRow')) $('apiRelayPresetRow').style.display = relay ? '' : 'none';
   if ($('apiRemoteGatewayBox')) $('apiRemoteGatewayBox').style.display = remote ? 'block' : 'none';
   const savedBaseUrl = loadRemoteGatewayBaseUrl();
-  if (remote && $('apiRemoteGatewayBaseUrl') && !$('apiRemoteGatewayBaseUrl').value) {
-    $('apiRemoteGatewayBaseUrl').value = savedBaseUrl;
+  if ($('apiRemoteGatewayBaseUrl')) {
+    $('apiRemoteGatewayBaseUrl').readOnly = relay;
+    $('apiRemoteGatewayBaseUrl').placeholder = relay ? relayPreset.baseUrl : 'http://100.81.61.119:18080/v1';
+    if (relay) {
+      $('apiRemoteGatewayBaseUrl').value = relayPreset.baseUrl;
+    } else if (remote && (!$('apiRemoteGatewayBaseUrl').value || RELAY_PRESETS.some(function(item) { return item.baseUrl === $('apiRemoteGatewayBaseUrl').value; }))) {
+      $('apiRemoteGatewayBaseUrl').value = savedBaseUrl;
+    }
+  }
+  if ($('apiRemoteGatewayApiKey')) {
+    $('apiRemoteGatewayApiKey').placeholder = relay ? 'sk-...' : 'agt_codex_xxx';
   }
   if (remote && $('remoteGatewayBaseUrl') && !$('remoteGatewayBaseUrl').value) {
     $('remoteGatewayBaseUrl').value = savedBaseUrl;
   }
   if ($('localAccessHint')) {
-    $('localAccessHint').textContent = remote
-      ? '播放按钮会把本机 Codex App 指向另一台电脑的 Gateway；本机账号池不会参与请求。'
-      : '点击“添加账号”维护本机 API 服务集合；播放按钮会切到本机 API 服务模式。';
+    $('localAccessHint').textContent = relay
+      ? ('播放按钮会把本机 Codex App 指向 ' + relayPreset.label + '；请输入该中转站 API Key，本机账号池不会参与请求。')
+      : (remote
+        ? '播放按钮会把本机 Codex App 指向另一台电脑的 Gateway；本机账号池不会参与请求。'
+        : '点击“添加账号”维护本机 API 服务集合；播放按钮会切到本机 API 服务模式。');
   }
   syncRemoteGatewayRememberControls();
 }
@@ -5862,16 +6006,23 @@ function selectedRepairableSessions() {
   });
 }
 
+function selectedSidebarRefreshSessions() {
+  return (state.sessions || []).filter(function(item) {
+    return item.canRefreshSidebar && state.selectedSessionIds.has(item.id);
+  });
+}
+
 function sessionVisibilityLabel(item) {
   if (item.archived) return '\u5df2\u5f52\u6863';
   if (item.isSubagentThread) return '\u5b50\u4f1a\u8bdd\uff0c\u4e0d\u5728\u4fa7\u680f';
-  if (item.providerMismatch || item.fileProviderMismatch || item.indexProviderMismatch || item.indexProviderMissing || item.indexMissing || item.indexArchivedMismatch || item.indexCwdMissing || item.indexCwdMismatch || item.sqliteMissing || item.userEventMissing) return '\u5f53\u524d\u6a21\u5f0f\u4e0d\u53ef\u89c1';
+  if (item.canRepairVisibility) return '\u5f53\u524d\u6a21\u5f0f\u4e0d\u53ef\u89c1';
   return '\u5f53\u524d\u6a21\u5f0f\u53ef\u89c1';
 }
 
 function syncSessionControls() {
   const selectedDelete = selectedArchivedSessions().length;
   const selectedRepair = selectedRepairableSessions().length;
+  const selectedRefresh = selectedSidebarRefreshSessions().length;
   const provider = state.sessionsCurrentProvider || 'openai';
   if ($('sessionManagerStatus')) {
     $('sessionManagerStatus').textContent = state.sessionsLoading
@@ -5879,10 +6030,11 @@ function syncSessionControls() {
       : ('provider=' + provider + ' \u00b7 \u5df2\u52a0\u8f7d ' + (state.sessions || []).length + ' \u4e2a'
         + (state.sessionHiddenChildThreadCount ? (' \u00b7 \u5df2\u9690\u85cf\u5b50\u4f1a\u8bdd ' + state.sessionHiddenChildThreadCount) : '')
         + (state.sessionRepairableVisibilityCount ? (' \u00b7 \u53ef\u4fee\u590d ' + state.sessionRepairableVisibilityCount) : '')
-        + ((selectedDelete || selectedRepair) ? (' \u00b7 \u5df2\u9009 \u5220\u9664' + selectedDelete + '/\u4fee\u590d' + selectedRepair) : ''));
+        + ((selectedDelete || selectedRepair || selectedRefresh) ? (' \u00b7 \u5df2\u9009 \u5220\u9664' + selectedDelete + '/\u4fee\u590d' + selectedRepair + '/\u5237\u65b0' + selectedRefresh) : ''));
   }
   if ($('deleteSelectedSessionsBtn')) $('deleteSelectedSessionsBtn').disabled = selectedDelete <= 0 || state.sessionsLoading;
   if ($('repairSelectedSessionsBtn')) $('repairSelectedSessionsBtn').disabled = selectedRepair <= 0 || state.sessionsLoading;
+  if ($('refreshSelectedSessionsSidebarBtn')) $('refreshSelectedSessionsSidebarBtn').disabled = selectedRefresh <= 0 || state.sessionsLoading;
 }
 
 function renderSessionManager() {
@@ -5904,7 +6056,8 @@ function renderSessionManager() {
   list.innerHTML = state.sessions.map(function(item) {
     const canDelete = Boolean(item.archived);
     const canRepair = Boolean(item.canRepairVisibility);
-    const actionable = canDelete || canRepair;
+    const canRefresh = Boolean(item.canRefreshSidebar);
+    const actionable = canDelete || canRepair || canRefresh;
     const checked = state.selectedSessionIds.has(item.id);
     const providerText = item.effectiveModelProvider || item.modelProvider || item.fileModelProvider || 'openai';
     const meta = [
@@ -5997,34 +6150,97 @@ function selectAllRepairableSessions() {
   renderSessionManager();
 }
 
+function selectAllRefreshableSessions() {
+  (state.sessions || []).forEach(function(item) {
+    if (item.canRefreshSidebar) state.selectedSessionIds.add(item.id);
+  });
+  renderSessionManager();
+}
+
 function clearSessionSelection() {
   state.selectedSessionIds.clear();
   renderSessionManager();
 }
 
-async function repairSelectedSessionsVisibility() {
-  const selected = selectedRepairableSessions();
-  if (!selected.length) return toast('\u8bf7\u5148\u9009\u62e9\u53ef\u4fee\u590d\u53ef\u89c1\u6027\u7684\u4f1a\u8bdd');
-  const provider = state.sessionsCurrentProvider || '\u5f53\u524d provider';
-  const confirmMessage = '\u786e\u5b9a\u628a\u9009\u4e2d\u7684 ' + selected.length + ' \u4e2a\u4f1a\u8bdd\u540c\u6b65\u5230 ' + provider + ' \u5417\uff1f'
+async function refreshSelectedSessionsSidebar() {
+  const selected = selectedSidebarRefreshSessions();
+  if (!selected.length) return toast('请先选择可刷新侧栏的未归档会话');
+  const provider = state.sessionsCurrentProvider || '当前 provider';
+  const sessionIds = selected.map(function(item) { return item.id; });
+  const confirmMessage = '确定刷新选中的 ' + selected.length + ' 个会话在 Codex App 侧栏里的显示吗？'
     + String.fromCharCode(10, 10)
-    + '\u4f1a\u5148\u5907\u4efd SQLite \u72b6\u6001\u6570\u636e\u5e93\u548c session_index\uff0c\u518d\u53ea\u4fee\u6539 provider/index/cwd \u7b49\u4f1a\u8bdd\u5143\u4fe1\u606f\uff0c\u6700\u540e\u8c03\u7528\u5b98\u65b9 Codex app-server \u91cd\u5efa\u4fa7\u680f\u7d22\u5f15\uff1b\u4e0d\u4f1a\u5c55\u793a\u6216\u8bb0\u5f55 prompt/content/token\u3002';
+    + '这会备份 SQLite 状态数据库和 session_index，然后只更新侧栏元信息（source/thread_source/cwd/rollout_path/title/preview/updated_at/user_event），不展示或记录 prompt/content/token。'
+    + String.fromCharCode(10, 10)
+    + '注意：刷新会更新 selected 会话的 updated_at，Codex App 侧栏里这些会话可能会临时排到更靠前。目标 provider：' + provider;
   if (!confirm(confirmMessage)) return;
-  const res = await fetch('/_admin/sessions/repair-visibility', {
+
+  const res = await fetch('/_admin/sessions/repair-sidebar', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      sessionIds: selected.map(function(item) { return item.id; }),
+      sessionIds: sessionIds,
       targetProvider: state.sessionsCurrentProvider || null,
     }),
   });
   const data = await res.json();
   setOutput(data);
   if (!res.ok || data.ok === false) {
+    toast(data.error || '刷新侧栏失败');
+    return;
+  }
+  toast('已刷新 ' + data.repairedCount + ' 个会话的侧栏元信息；官方索引重建'
+    + (data.officialMetadataRebuild && data.officialMetadataRebuild.ok ? '成功' : '失败'));
+  state.selectedSessionIds.clear();
+  await loadSessions();
+}
+
+async function repairSelectedSessionsVisibility() {
+  const selected = selectedRepairableSessions();
+  if (!selected.length) return toast('\u8bf7\u5148\u9009\u62e9\u53ef\u4fee\u590d\u53ef\u89c1\u6027\u7684\u4f1a\u8bdd');
+  const provider = state.sessionsCurrentProvider || '\u5f53\u524d provider';
+  const sessionIds = selected.map(function(item) { return item.id; });
+  const targetProvider = state.sessionsCurrentProvider || null;
+  const confirmMessage = '\u786e\u5b9a\u628a\u9009\u4e2d\u7684 ' + selected.length + ' \u4e2a\u4f1a\u8bdd\u540c\u6b65\u5230 ' + provider + ' \u5417\uff1f'
+    + String.fromCharCode(10, 10)
+    + '\u4f1a\u5148\u5907\u4efd SQLite \u72b6\u6001\u6570\u636e\u5e93\u548c session_index\uff0c\u5148\u4fee\u590d provider/index/cwd \u7b49\u53ef\u89c1\u6027\u5143\u4fe1\u606f\uff0c\u518d\u8ffd\u52a0\u4e00\u6b21\u4fa7\u680f\u5237\u65b0\uff08updated_at/title/preview/user_event\uff09\uff0c\u5c3d\u91cf\u8ba9 Codex App \u7acb\u5373\u52a0\u8f7d\u51fa\u6765\uff1b\u4e0d\u4f1a\u5c55\u793a\u6216\u8bb0\u5f55 prompt/content/token\u3002';
+  if (!confirm(confirmMessage)) return;
+  const res = await fetch('/_admin/sessions/repair-visibility', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sessionIds: sessionIds,
+      targetProvider: targetProvider,
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok || data.ok === false) {
+    setOutput(data);
     toast(data.error || '\u4fee\u590d\u53ef\u89c1\u6027\u5931\u8d25');
     return;
   }
-  toast('\u5df2\u4fee\u590d ' + data.repairedCount + ' \u4e2a\u4f1a\u8bdd\u53ef\u89c1\u6027\uff1b\u5b98\u65b9\u7d22\u5f15\u91cd\u5efa' + (data.officialMetadataRebuild && data.officialMetadataRebuild.ok ? '\u6210\u529f' : '\u5931\u8d25'));
+
+  const sidebarRes = await fetch('/_admin/sessions/repair-sidebar', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sessionIds: sessionIds,
+      targetProvider: targetProvider,
+    }),
+  });
+  const sidebarData = await sidebarRes.json();
+  setOutput({
+    visibilityRepair: data,
+    sidebarRefresh: sidebarData,
+  });
+  if (!sidebarRes.ok || sidebarData.ok === false) {
+    toast('\u5df2\u4fee\u590d ' + data.repairedCount + ' \u4e2a\u4f1a\u8bdd\u53ef\u89c1\u6027\uff0c\u4f46\u4fa7\u680f\u52a0\u901f\u5237\u65b0\u5931\u8d25\uff1b\u4ecd\u53ef\u80fd\u9700\u8981\u7b49\u5f85 1~2 \u5206\u949f');
+    state.selectedSessionIds.clear();
+    await loadSessions();
+    return;
+  }
+
+  toast('\u5df2\u4fee\u590d ' + data.repairedCount + ' \u4e2a\u4f1a\u8bdd\uff0c\u5e76\u5b8c\u6210\u4fa7\u680f\u5237\u65b0\uff1b\u5b98\u65b9\u7d22\u5f15\u91cd\u5efa'
+    + (sidebarData.officialMetadataRebuild && sidebarData.officialMetadataRebuild.ok ? '\u6210\u529f' : '\u5931\u8d25'));
   state.selectedSessionIds.clear();
   await loadSessions();
 }
@@ -7065,7 +7281,7 @@ async function testChat() {
 
 
 async function activateApiServiceForCodexApp() {
-  if (selectedApiServiceTargetMode() === 'remote') {
+  if (selectedApiServiceTargetMode() !== 'local') {
     return await activateRemoteGatewayForCodexApp('apiCard');
   }
   const ids = selectedApiAccountIds();
@@ -7102,14 +7318,24 @@ async function activateApiServiceForCodexApp() {
 
 function remoteGatewayForm(source) {
   const fromApiCard = source === 'apiCard';
+  const mode = externalApiModeForSource(source);
+  const label = externalApiLabel(mode);
   const baseInput = fromApiCard ? $('apiRemoteGatewayBaseUrl') : $('remoteGatewayBaseUrl');
   const keyInput = fromApiCard ? $('apiRemoteGatewayApiKey') : $('remoteGatewayApiKey');
   const rememberInput = fromApiCard ? $('apiRemoteGatewayRememberKey') : $('remoteGatewayRememberKey');
-  const baseUrl = baseInput ? baseInput.value.trim() : '';
+  const relayBaseUrl = externalApiBaseUrlForMode(mode);
+  const baseUrl = relayBaseUrl || (baseInput ? baseInput.value.trim() : '');
   const apiKey = keyInput ? keyInput.value.trim() : '';
-  if (!baseUrl) throw new Error('请先填写远程 Gateway Base URL');
-  if (!apiKey) throw new Error('请先填写远程 Gateway API Key');
-  return { baseUrl, apiKey, rememberKey: !!(rememberInput && rememberInput.checked) };
+  if (!baseUrl) throw new Error('请先填写' + label + ' Base URL');
+  if (!apiKey) throw new Error('请先填写' + label + ' API Key');
+  return {
+    baseUrl,
+    apiKey,
+    rememberKey: !!(rememberInput && rememberInput.checked),
+    externalMode: mode,
+    targetLabel: label,
+    compatibility: !!relayBaseUrl,
+  };
 }
 
 function setRemoteGatewayStatus(text, ok, source) {
@@ -7126,10 +7352,11 @@ function setRemoteGatewayStatus(text, ok, source) {
 
 function updateRememberRemoteGatewayKeyFromControl(source) {
   const fromApiCard = source === 'apiCard';
+  const mode = externalApiModeForSource(source);
   const rememberInput = fromApiCard ? $('apiRemoteGatewayRememberKey') : $('remoteGatewayRememberKey');
   const keyInput = fromApiCard ? $('apiRemoteGatewayApiKey') : $('remoteGatewayApiKey');
   const remember = !!(rememberInput && rememberInput.checked);
-  setRememberRemoteGatewayKey(remember, keyInput ? keyInput.value : '');
+  setRememberExternalApiKey(mode, remember, keyInput ? keyInput.value : '');
   syncRemoteGatewayRememberControls();
 }
 
@@ -7141,10 +7368,10 @@ async function testRemoteGateway(source) {
     toast(String(err.message || err));
     return;
   }
-  saveRemoteGatewayBaseUrl(payload.baseUrl);
-  setRememberRemoteGatewayKey(payload.rememberKey, payload.apiKey);
+  if (!externalApiBaseUrlForMode(payload.externalMode)) saveRemoteGatewayBaseUrl(payload.baseUrl);
+  setRememberExternalApiKey(payload.externalMode, payload.rememberKey, payload.apiKey);
   setRemoteGatewayStatus('测试中...', null);
-  setOutput('正在测试远程 Gateway...');
+  setOutput('正在测试' + payload.targetLabel + '...');
   const res = await fetch('/_admin/codex-app/remote-api-service/test', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -7153,11 +7380,14 @@ async function testRemoteGateway(source) {
   const data = await res.json();
   setOutput(data);
   if (data.ok) {
-    setRemoteGatewayStatus('可用 · ' + data.latencyMs + 'ms', true, source);
-    toast('远程 Gateway 可用');
+    const compat = data.compatibilityTested && data.compatibility
+      ? (' · Responses ' + data.compatibility.latencyMs + 'ms · ' + data.compatibility.model)
+      : '';
+    setRemoteGatewayStatus('可用 · ' + data.latencyMs + 'ms' + compat, true, source);
+    toast(payload.targetLabel + '可用');
   } else {
     setRemoteGatewayStatus('不可用', false, source);
-    toast(data.error || '远程 Gateway 测试失败');
+    toast(data.error || (payload.targetLabel + '测试失败'));
   }
   return data;
 }
@@ -7170,16 +7400,18 @@ async function activateRemoteGatewayForCodexApp(source) {
     toast(String(err.message || err));
     return;
   }
-  const confirmMessage = '确定让本机 Codex App 使用远程 Gateway 吗？'
+  const confirmMessage = '确定让本机 Codex App 使用' + payload.targetLabel + '吗？'
     + String.fromCharCode(10, 10)
     + 'Base URL: ' + payload.baseUrl
     + String.fromCharCode(10, 10)
-    + '会先测试远程 /v1/models；成功后备份并覆盖本机 ~/.codex/auth.json 和 config.toml，然后自动重启 Codex App。';
+    + (payload.compatibility
+      ? '会先测试 /v1/models 和 /v1/responses 真实会话兼容性；成功后备份并覆盖本机 ~/.codex/auth.json 和 config.toml，然后自动重启 Codex App。'
+      : '会先测试远程 /v1/models；成功后备份并覆盖本机 ~/.codex/auth.json 和 config.toml，然后自动重启 Codex App。');
   if (!confirm(confirmMessage)) return;
-  saveRemoteGatewayBaseUrl(payload.baseUrl);
-  setRememberRemoteGatewayKey(payload.rememberKey, payload.apiKey);
+  if (!externalApiBaseUrlForMode(payload.externalMode)) saveRemoteGatewayBaseUrl(payload.baseUrl);
+  setRememberExternalApiKey(payload.externalMode, payload.rememberKey, payload.apiKey);
   setRemoteGatewayStatus('写入中...', null, source);
-  setOutput('正在写入远程 Gateway API 服务配置...');
+  setOutput('正在写入' + payload.targetLabel + ' API 服务配置...');
   const res = await fetch('/_admin/codex-app/remote-api-service', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -7192,8 +7424,8 @@ async function activateRemoteGatewayForCodexApp(source) {
   const data = await res.json();
   setOutput(data);
   if (data.ok) {
-    setRemoteGatewayStatus('已写入远程', true, source);
-    toast('已写入远程 Gateway，已安排重启 Codex App');
+    setRemoteGatewayStatus('已写入', true, source);
+    toast('已写入' + payload.targetLabel + '，已安排重启 Codex App');
     await loadState();
     setActiveTab('codexapp');
   } else {
@@ -7839,8 +8071,10 @@ $('activateApiServiceBtn').onclick = activateApiServiceForCodexApp;
 if ($('refreshSessionsBtn')) $('refreshSessionsBtn').onclick = loadSessions;
 if ($('selectAllSessionsBtn')) $('selectAllSessionsBtn').onclick = selectAllDeletableSessions;
 if ($('selectRepairableSessionsBtn')) $('selectRepairableSessionsBtn').onclick = selectAllRepairableSessions;
+if ($('selectRefreshableSessionsBtn')) $('selectRefreshableSessionsBtn').onclick = selectAllRefreshableSessions;
 if ($('clearSessionSelectionBtn')) $('clearSessionSelectionBtn').onclick = clearSessionSelection;
 if ($('repairSelectedSessionsBtn')) $('repairSelectedSessionsBtn').onclick = repairSelectedSessionsVisibility;
+if ($('refreshSelectedSessionsSidebarBtn')) $('refreshSelectedSessionsSidebarBtn').onclick = refreshSelectedSessionsSidebar;
 if ($('deleteSelectedSessionsBtn')) $('deleteSelectedSessionsBtn').onclick = deleteSelectedSessions;
 if ($('refreshProcessCleanupBtn')) $('refreshProcessCleanupBtn').onclick = loadProcessCleanup;
 if ($('selectKillableProcessesBtn')) $('selectKillableProcessesBtn').onclick = selectAllKillableNodeProcesses;
@@ -7879,6 +8113,11 @@ $('saveQuickConfigBtn').onclick = saveQuickConfig;
 $('testRemoteGatewayBtn').onclick = function() { testRemoteGateway().catch(function(err) { setRemoteGatewayStatus('测试失败', false); setOutput(String(err)); }); };
 $('activateRemoteGatewayBtn').onclick = function() { activateRemoteGatewayForCodexApp().catch(function(err) { setRemoteGatewayStatus('写入失败', false); setOutput(String(err)); }); };
 $('apiServiceTargetMode').onchange = syncApiServiceTargetMode;
+if ($('apiRelayPresetSelect')) $('apiRelayPresetSelect').onchange = function() {
+  saveRelayPresetId($('apiRelayPresetSelect').value);
+  setRemoteGatewayStatus('未测试', null, 'apiCard');
+  syncApiServiceTargetMode();
+};
 $('apiTestRemoteGatewayBtn').onclick = function() { testRemoteGateway('apiCard').catch(function(err) { setRemoteGatewayStatus('测试失败', false, 'apiCard'); setOutput(String(err)); }); };
 $('apiRemoteGatewayRememberKey').onchange = function() { updateRememberRemoteGatewayKeyFromControl('apiCard'); };
 $('remoteGatewayRememberKey').onchange = function() { updateRememberRemoteGatewayKeyFromControl(); };
