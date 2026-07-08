@@ -118,7 +118,7 @@ function codexClientModel(id) {
     max_context_window: 1000000,
     default_reasoning_level: 'medium',
     supported_reasoning_levels: CODEX_CLIENT_REASONING_LEVELS.map((item) => ({ ...item })),
-    prefer_websockets: true,
+    prefer_websockets: false,
     visibility: CODEX_CLIENT_HIDDEN_MODELS.has(id) ? 'hide' : 'show',
   };
 }
